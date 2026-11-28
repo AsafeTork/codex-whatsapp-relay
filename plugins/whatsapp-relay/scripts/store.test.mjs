@@ -71,3 +71,32 @@ test("rebuilds relation indexes from the persisted message cache", async () => {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("merges concurrent store snapshots instead of overwriting another process's messages", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "whatsapp-store-merge-"));
+  const filePath = path.join(dir, "store.json");
+  const first = new WhatsAppStore(filePath);
+  const second = new WhatsAppStore(filePath);
+  try {
+    await Promise.all([first.load(), second.load()]);
+    first.ingestMessage({ key: { remoteJid: "history@g.us", id: "older-1" },
+      messageTimestamp: 10, message: { conversation: "older history" } });
+    clearTimeout(first.pendingSave);
+    first.pendingSave = null;
+    await first.save();
+
+    second.upsertChat({ id: "another@g.us", subject: "Another group" });
+    clearTimeout(second.pendingSave);
+    second.pendingSave = null;
+    await second.save();
+
+    const verify = new WhatsAppStore(filePath);
+    await verify.load();
+    assert.equal(verify.getMessageCount("history@g.us"), 1);
+    assert.equal(verify.data.chats["another@g.us"].name, "Another group");
+  } finally {
+    clearTimeout(first.pendingSave);
+    clearTimeout(second.pendingSave);
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

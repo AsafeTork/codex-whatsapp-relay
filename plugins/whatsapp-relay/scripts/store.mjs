@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
 
 const DEFAULT_MAX_MESSAGES_PER_CHAT = 200;
 
@@ -12,6 +14,145 @@ function emptyStore() {
     chats: {},
     contacts: {},
     messages: {}
+  };
+}
+
+function processIsRunning(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+async function acquireStoreLock(filePath, timeoutMs = 10_000) {
+  const lockPath = `${filePath}.lock`;
+  const startedAt = Date.now();
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      await fs.mkdir(lockPath);
+      await fs.writeFile(
+        path.join(lockPath, "owner.json"),
+        JSON.stringify({ pid: process.pid, at: new Date().toISOString() })
+      );
+      return () => fs.rm(lockPath, { recursive: true, force: true });
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+
+      let owner = null;
+      try {
+        owner = JSON.parse(await fs.readFile(path.join(lockPath, "owner.json"), "utf8"));
+      } catch {}
+
+      let stale = owner?.pid ? !processIsRunning(owner.pid) : false;
+      if (!owner?.pid) {
+        try {
+          stale = Date.now() - (await fs.stat(lockPath)).mtimeMs > 30_000;
+        } catch (statError) {
+          if (statError?.code === "ENOENT") continue;
+        }
+      }
+      if (stale) {
+        await fs.rm(lockPath, { recursive: true, force: true }).catch(() => {});
+        continue;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  throw new Error(`Timed out waiting for WhatsApp cache lock: ${filePath}`);
+}
+
+function timestampOf(value) {
+  const time = Date.parse(value?.updatedAt ?? "");
+  return Number.isFinite(time) ? time : 0;
+}
+
+function mergeNamedRecords(diskRecords = {}, localRecords = {}) {
+  const result = { ...diskRecords };
+  for (const [id, local] of Object.entries(localRecords)) {
+    const disk = result[id];
+    if (!disk) {
+      result[id] = local;
+      continue;
+    }
+
+    const newer = timestampOf(local) >= timestampOf(disk) ? local : disk;
+    const older = newer === local ? disk : local;
+    result[id] = { ...older, ...newer };
+    if (Array.isArray(disk.labels) || Array.isArray(local.labels)) {
+      result[id].labels = [...new Set([...(disk.labels ?? []), ...(local.labels ?? [])])].sort();
+    }
+    if (disk.unreadCount !== undefined || local.unreadCount !== undefined) {
+      result[id].unreadCount = Math.max(disk.unreadCount ?? 0, local.unreadCount ?? 0);
+    }
+
+    const diskLast = disk.lastMessageTimestamp ?? disk.timestamp ?? 0;
+    const localLast = local.lastMessageTimestamp ?? local.timestamp ?? 0;
+    if (diskLast > localLast) {
+      for (const key of ["lastMessageTimestamp", "lastMessageText", "lastMessageType"]) {
+        if (disk[key] !== undefined) result[id][key] = disk[key];
+      }
+    }
+  }
+  return result;
+}
+
+function mergeMessages(diskMessages = {}, localMessages = {}, limits = {}) {
+  const result = {};
+  const chatIds = new Set([...Object.keys(diskMessages), ...Object.keys(localMessages)]);
+  for (const chatId of chatIds) {
+    const byId = new Map();
+    for (const message of [...(diskMessages[chatId] ?? []), ...(localMessages[chatId] ?? [])]) {
+      const key = message.id ?? `${message.timestamp ?? 0}:${message.participant ?? ""}:${message.text ?? ""}`;
+      const previous = byId.get(key);
+      if (!previous) {
+        byId.set(key, message);
+        continue;
+      }
+
+      const merged = { ...previous, ...message };
+      merged.mentionedJids = [...new Set([...(previous.mentionedJids ?? []), ...(message.mentionedJids ?? [])])];
+      for (const field of ["replyToMessageId", "replyToParticipantJid", "quotedText", "media"]) {
+        merged[field] = message[field] ?? previous[field] ?? null;
+      }
+      byId.set(key, merged);
+    }
+
+    const messages = [...byId.values()].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+    result[chatId] = messages.slice(-Math.max(200, limits[chatId] ?? 0, messages.length));
+  }
+  return result;
+}
+
+async function readStoreSnapshot(filePath) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, "utf8"));
+  } catch (error) {
+    if (error?.code === "ENOENT") return emptyStore();
+    throw error;
+  }
+}
+
+function mergeStoreSnapshots(disk, local) {
+  const diskLimits = disk.meta?.messageLimitByChat ?? {};
+  const localLimits = local.meta?.messageLimitByChat ?? {};
+  const limits = {};
+  for (const chatId of new Set([...Object.keys(diskLimits), ...Object.keys(localLimits)])) {
+    limits[chatId] = Math.max(diskLimits[chatId] ?? 0, localLimits[chatId] ?? 0);
+  }
+
+  return {
+    ...disk,
+    ...local,
+    meta: { ...disk.meta, ...local.meta, messageLimitByChat: limits },
+    chats: mergeNamedRecords(disk.chats, local.chats),
+    contacts: mergeNamedRecords(disk.contacts, local.contacts),
+    messages: mergeMessages(disk.messages, local.messages, limits)
   };
 }
 
@@ -272,8 +413,23 @@ export class WhatsAppStore {
   }
 
   async save() {
-    this.data.meta.updatedAt = new Date().toISOString();
-    await fs.writeFile(this.filePath, JSON.stringify(this.data, null, 2));
+    const releaseLock = await acquireStoreLock(this.filePath);
+    const temporary = `${this.filePath}.${randomUUID()}.tmp`;
+    try {
+      this.data = mergeStoreSnapshots(await readStoreSnapshot(this.filePath), this.data);
+      this.data.meta.updatedAt = new Date().toISOString();
+      await fs.writeFile(temporary, JSON.stringify(this.data, null, 2), { flag: "wx", mode: 0o600 });
+      await fs.rename(temporary, this.filePath);
+      this.rebuildRelationIndexes();
+    } finally {
+      try {
+        await fs.unlink(temporary).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      } finally {
+        await releaseLock();
+      }
+    }
   }
 
   scheduleSave() {
