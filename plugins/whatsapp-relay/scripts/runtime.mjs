@@ -140,6 +140,13 @@ function payloadHasChat(payload, chatId) {
   return (payload.messages ?? []).some((message) => message?.key?.remoteJid === chatId);
 }
 
+export function toWhatsAppHistoryTimestampMs(timestampSeconds) {
+  if (!Number.isFinite(timestampSeconds) || timestampSeconds <= 0) {
+    throw new TypeError("History timestamps must be positive Unix seconds.");
+  }
+  return Math.trunc(timestampSeconds * 1000);
+}
+
 export class WhatsAppRuntime {
   constructor({ logLevel = "warn" } = {}) {
     this.logger = createLogger(logLevel);
@@ -457,7 +464,7 @@ export class WhatsAppRuntime {
         fromMe: oldestMessage.fromMe,
         participant: oldestMessage.participant ?? undefined
       },
-      oldestMessage.timestamp
+      toWhatsAppHistoryTimestampMs(oldestMessage.timestamp)
     );
 
     const syncResult = await syncResultPromise;
