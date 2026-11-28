@@ -503,6 +503,50 @@ server.tool(
 );
 
 server.tool(
+  "whatsapp_message_relations",
+  "Inspect indexed WhatsApp message links: mentions, the message replied to, replies to a message, and nearby messages mentioning the same accounts.",
+  {
+    messageId: z.string().min(1).optional(),
+    mentionedJid: z.string().min(1).optional(),
+    limit: z.number().int().min(1).max(100).optional()
+  },
+  async ({ messageId, mentionedJid, limit = 30 }) => {
+    try {
+      if (!messageId && !mentionedJid) {
+        throw new Error("Provide messageId or mentionedJid.");
+      }
+      const lines = [];
+      if (messageId) {
+        const relations = runtime.store.getMessageRelations(messageId);
+        if (!relations) throw new Error(`Message ${messageId} was not found in the local cache.`);
+        lines.push(`message: ${messageSummary(relations.message)}`);
+        if (relations.message.mentionedJids?.length) {
+          lines.push(`mentions: ${relations.message.mentionedJids.join(", ")}`);
+        }
+        lines.push(`reply_to: ${relations.replyTo ? messageSummary(relations.replyTo) : relations.message.replyToMessageId ?? "none"}`);
+        lines.push("replies:");
+        lines.push(...relations.replies.slice(0, limit).map(messageSummary));
+        if (!relations.replies.length) lines.push("- none cached");
+        if (relations.mentionedMessages.length) {
+          lines.push("other_messages_mentioning_the_same_accounts:");
+          lines.push(...relations.mentionedMessages.slice(0, limit).map(messageSummary));
+        }
+        if (relations.message.media) lines.push(`media: ${JSON.stringify(relations.message.media)}`);
+      }
+      if (mentionedJid) {
+        const mentions = runtime.store.findMentions(mentionedJid, { limit });
+        lines.push(`messages_mentioning ${mentionedJid}:`);
+        lines.push(...mentions.map(messageSummary));
+        if (!mentions.length) lines.push("- none in cached messages");
+      }
+      return textResult(lines.join("\n"));
+    } catch (error) {
+      return textResult(error.message, { isError: true });
+    }
+  }
+);
+
+server.tool(
   "whatsapp_sync_history",
   "Request older messages for a WhatsApp chat and store them in the local cache.",
   {

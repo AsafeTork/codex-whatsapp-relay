@@ -25,6 +25,9 @@ Use this skill when the user wants to connect WhatsApp, inspect recent chats, re
 
 6. If the user wants to control Codex from WhatsApp, set up the controller bridge:
 
+7. For relationship questions, use `whatsapp_message_relations` with a cached `messageId` to inspect its explicit mentions, quoted parent, and replies, or use `mentionedJid` to list cached messages that mention an account. Results only cover messages in the local cache; sync history when WhatsApp makes older messages available.
+8. Treat `media` fields as indexed metadata (kind, MIME type, filename, size, duration, caption). The cache does not claim OCR or transcription text unless an extraction tool explicitly produced it.
+
    Use `whatsapp_allow_controller`, then `whatsapp_start_controller_bridge`.
 
 7. Once the bridge is running, allowed direct chats can:

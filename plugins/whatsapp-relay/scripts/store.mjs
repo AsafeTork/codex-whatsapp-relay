@@ -130,6 +130,59 @@ export function extractAudioMessage(message) {
   return payload.audioMessage;
 }
 
+function collectContextInfo(value, result = []) {
+  if (!value || typeof value !== "object") return result;
+  if (Array.isArray(value)) {
+    for (const item of value) collectContextInfo(item, result);
+    return result;
+  }
+  if (value.contextInfo && typeof value.contextInfo === "object") {
+    result.push(value.contextInfo);
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (key !== "contextInfo" && child && typeof child === "object") {
+      collectContextInfo(child, result);
+    }
+  }
+  return result;
+}
+
+function normalizeJid(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : null;
+}
+
+export function extractMessageRelations(message) {
+  const contexts = collectContextInfo(unwrapMessage(message));
+  const mentionedJids = [...new Set(contexts.flatMap((context) =>
+    (context.mentionedJid ?? []).map(normalizeJid).filter(Boolean)
+  ))];
+  const reply = contexts.find((context) => context.stanzaId);
+  const quotedText = reply?.quotedMessage ? extractMessageText(reply.quotedMessage) : null;
+  return {
+    mentionedJids,
+    replyToMessageId: reply?.stanzaId ?? null,
+    replyToParticipantJid: normalizeJid(reply?.participant),
+    quotedText: quotedText && !quotedText.startsWith("[") ? quotedText : null
+  };
+}
+
+function extractMediaMetadata(message) {
+  const payload = unwrapMessage(message) ?? {};
+  const type = Object.keys(payload)[0] ?? "unknown";
+  const media = payload.imageMessage ?? payload.videoMessage ?? payload.audioMessage ??
+    payload.documentMessage ?? payload.stickerMessage;
+  if (!media) return null;
+  return {
+    type: type.replace(/Message$/, ""),
+    mimetype: media.mimetype ?? null,
+    fileName: media.fileName ?? null,
+    fileLength: normalizeTimestamp(media.fileLength),
+    seconds: media.seconds ?? null,
+    ptt: Boolean(media.ptt),
+    caption: media.caption ?? null
+  };
+}
+
 function preferredChatName(chat, contact) {
   return (
     chat.name ||
@@ -147,6 +200,9 @@ export class WhatsAppStore {
     this.filePath = filePath;
     this.data = emptyStore();
     this.pendingSave = null;
+    this.messageById = new Map();
+    this.repliesById = new Map();
+    this.mentionsByJid = new Map();
   }
 
   async load() {
@@ -165,10 +221,53 @@ export class WhatsAppStore {
         contacts: parsed.contacts ?? {},
         messages: parsed.messages ?? {}
       };
+      this.rebuildRelationIndexes();
     } catch (error) {
       if (error?.code !== "ENOENT") {
         throw error;
       }
+    }
+  }
+
+  rebuildRelationIndexes() {
+    this.messageById.clear();
+    this.repliesById.clear();
+    this.mentionsByJid.clear();
+    for (const messages of Object.values(this.data.messages)) {
+      for (const message of messages) this.indexMessageRelations(message);
+    }
+  }
+
+  indexMessageRelations(message) {
+    if (!message?.id) return;
+    this.messageById.set(message.id, message);
+    if (message.replyToMessageId) {
+      const replies = this.repliesById.get(message.replyToMessageId) ?? [];
+      if (!replies.some((item) => item.id === message.id)) replies.push(message);
+      this.repliesById.set(message.replyToMessageId, replies);
+    }
+    for (const jid of message.mentionedJids ?? []) {
+      const key = normalizeJid(jid);
+      if (!key) continue;
+      const mentions = this.mentionsByJid.get(key) ?? [];
+      if (!mentions.some((item) => item.id === message.id)) mentions.push(message);
+      this.mentionsByJid.set(key, mentions);
+    }
+  }
+
+  unindexMessageRelations(message) {
+    if (!message?.id) return;
+    this.messageById.delete(message.id);
+    if (message.replyToMessageId) {
+      const replies = (this.repliesById.get(message.replyToMessageId) ?? []).filter((item) => item.id !== message.id);
+      if (replies.length) this.repliesById.set(message.replyToMessageId, replies);
+      else this.repliesById.delete(message.replyToMessageId);
+    }
+    for (const jid of message.mentionedJids ?? []) {
+      const key = normalizeJid(jid);
+      const mentions = (this.mentionsByJid.get(key) ?? []).filter((item) => item.id !== message.id);
+      if (mentions.length) this.mentionsByJid.set(key, mentions);
+      else this.mentionsByJid.delete(key);
     }
   }
 
@@ -303,13 +402,17 @@ export class WhatsAppStore {
       pushName: message.pushName ?? null,
       timestamp,
       text: extractMessageText(message.message),
-      messageType: extractMessageType(message.message)
+      messageType: extractMessageType(message.message),
+      ...extractMessageRelations(message.message),
+      media: extractMediaMetadata(message.message)
     };
 
     const list = this.data.messages[remoteJid] ?? [];
     const existingIndex = list.findIndex((item) => item.id === messageEntry.id);
 
+    let evicted = [];
     if (existingIndex >= 0) {
+      this.unindexMessageRelations(list[existingIndex]);
       list[existingIndex] = {
         ...list[existingIndex],
         ...messageEntry
@@ -319,7 +422,11 @@ export class WhatsAppStore {
     }
 
     list.sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
-    this.data.messages[remoteJid] = list.slice(-this.getMessageLimit(remoteJid));
+    const retained = list.slice(-this.getMessageLimit(remoteJid));
+    evicted = list.slice(0, Math.max(0, list.length - retained.length));
+    for (const oldMessage of evicted) this.unindexMessageRelations(oldMessage);
+    this.data.messages[remoteJid] = retained;
+    this.indexMessageRelations(messageEntry);
 
     const currentChat = this.data.chats[remoteJid] ?? {
       id: remoteJid,
@@ -403,6 +510,24 @@ export class WhatsAppStore {
 
   getMessageCount(chatId) {
     return (this.data.messages[chatId] ?? []).length;
+  }
+
+  getMessageRelations(messageId) {
+    const message = this.messageById.get(messageId) ?? null;
+    if (!message) return null;
+    return {
+      message,
+      replyTo: message.replyToMessageId ? this.messageById.get(message.replyToMessageId) ?? null : null,
+      replies: [...(this.repliesById.get(messageId) ?? [])].sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0)),
+      mentionedMessages: (message.mentionedJids ?? []).flatMap((jid) =>
+        this.mentionsByJid.get(normalizeJid(jid)) ?? []
+      ).filter((item, index, all) => item.id !== message.id && all.findIndex((candidate) => candidate.id === item.id) === index)
+    };
+  }
+
+  findMentions(jid, { limit = 50 } = {}) {
+    return [...(this.mentionsByJid.get(normalizeJid(jid)) ?? [])]
+      .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0)).slice(0, limit);
   }
 
   getOldestMessage(chatId) {
